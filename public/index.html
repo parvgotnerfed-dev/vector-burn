@@ -663,7 +663,7 @@ async function launch(){
   const token=++session,active=()=>token===session;
   const failure=msg=>{if(active())leave(msg)};
   const data={name:$('name').value||'VIPER',type:selected,room:room||'OPEN'};
-  timeout=setTimeout(()=>failure('Connection timeout. Check the room or choose solo.'),14000);
+  timeout=setTimeout(()=>failure('Connection timeout. Check the room or choose solo.'),26000);
   const pending=[];
   const loop=fn=>{
     let last=now();
@@ -695,21 +695,57 @@ async function launch(){
     socket.on('connect_error',()=>failure('Server unreachable. Solo is available.'));
     loop(()=>{if(me)socket.volatile.emit('control',input())});return;
   }
-  const arena=Flight.createArena(),guests=new Map();
+  const arena=Flight.createArena(),guests=new Map(),tabs=new Map();
   function runHost(){
     me='host';arena.add(me,data);arena.balance();
     loop(()=>{
       arena.input(me,input());const packet=arena.frame();if(pending.length)packet.events.unshift(...pending.splice(0));receive(packet);
+      for(const [id,at] of tabs)if(now()-at>25){
+        tabs.delete(id);arena.remove(id);arena.balance();
+      }
+      if(tabs.size)bus.postMessage({kind:'frame',packet});
       for(const c of guests.values())if(c.open&&c.bufferSize<3)c.send(packet);
     });
   }
   if(mode==='solo'){runHost();return}
+  const hosting=mode==='host',hostId='vburn-3-'+room;
+  const bus=window.BroadcastChannel?new BroadcastChannel(hostId):null;
+  const tabId='tab-'+Array.from(crypto.getRandomValues(new Uint32Array(3))).join('-');
+  let peer=null,localRoom=false,probe;
+  transport={destroy(){
+    clearInterval(probe);
+    bus?.postMessage({kind:hosting?'closed':'leave',id:tabId});
+    bus?.close();peer?.destroy();
+  }};
+  // Same-browser pilots do not need to negotiate an Internet route.
+  if(bus)bus.onmessage=({data:m})=>{
+    if(!active())return;
+    if(hosting){
+      if(me!=='host')return;
+      if(m.kind==='hello'&&!tabs.has(m.id)&&arena.add(m.id,m.options)){
+        tabs.set(m.id,now());arena.balance();
+      }
+      if(!tabs.has(m.id))return;
+      if(m.kind==='control'){tabs.set(m.id,now());arena.input(m.id,m.cmd)}
+      if(m.kind==='leave'){tabs.delete(m.id);arena.remove(m.id);arena.balance()}
+    }else if(m.kind==='frame'){
+      if(!localRoom&&!me&&m.packet.planes.some(p=>p.id===tabId)){
+        localRoom=true;me=tabId;clearInterval(probe);
+        loop(()=>bus.postMessage({kind:'control',id:tabId,cmd:input()}));
+      }
+      if(localRoom)receive(m.packet);
+    }else if(m.kind==='closed'&&localRoom)failure('Room closed.');
+  };
+  if(bus&&!hosting){
+    const hello=()=>bus.postMessage({kind:'hello',id:tabId,options:data});
+    probe=setInterval(hello,250);hello();
+    await new Promise(done=>setTimeout(done,1350));clearInterval(probe);
+    if(!active()||localRoom)return;
+  }
   try{
     if(!window.Peer)await loadScript('https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js');
-    if(!active())return;
-    const hosting=mode==='host',hostId='vburn-3-'+room;
-    const peer=hosting?new Peer(hostId):new Peer();
-    transport={destroy:()=>peer.destroy()};
+    if(!active()||localRoom)return;
+    peer=hosting?new Peer(hostId):new Peer();
     peer.on('error',e=>{
       if(hosting&&playing&&e.type==='webrtc')return;
       failure(e.type==='peer-unavailable'?'Room unavailable. Have the host take off first.':'Room connection failed. Try a new room or solo.');
@@ -717,8 +753,9 @@ async function launch(){
     peer.on('open',id=>{
       if(!active()||me)return;
       if(hosting){runHost();return}
-      const c=peer.connect(hostId,{reliable:false,serialization:'json',metadata:data});me=id;
-      c.on('data',packet=>{if(active())receive(packet)});
+      const c=peer.connect(hostId,{reliable:false,serialization:'binary',metadata:data});me=id;
+      $('msg').textContent='Establishing a direct link to '+room+'…';
+      c.on('data',packet=>{if(active()&&packet.time>(frame?.time||0))receive(packet)});
       c.on('open',()=>loop(()=>{if(c.open&&c.bufferSize<3)c.send(input())}));
       c.on('close',()=>failure('Room closed.'));c.on('error',()=>failure('Host unreachable.'));
     });
