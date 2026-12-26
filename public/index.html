@@ -123,7 +123,7 @@ const rnd=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296);
 // meshes using a reciprocal depth buffer and a reduced terrain grid.
 function softwareRenderer(canvas){
   const g=canvas.getContext('2d',{alpha:false});
-  let w,h,img,pixels,zbuf,ground,detail;
+  let w,h,img,pixels,zbuf,ground,detail,scenery;
   const view=new T.Matrix4(),mv=new T.Matrix4(),normal=new T.Matrix3();
   const v=V(),n=V(),c=new T.Color(),sunCam=V();
   const pack=(r,g,b)=>0xff000000|(min(255,b)<<16)|(min(255,g)<<8)|min(255,r);
@@ -193,7 +193,11 @@ function softwareRenderer(canvas){
     function screen(dst,pt){
       dst.z=pt.z<-.3?-1/pt.z:-1;dst.x=ox+pt.x*sx*dst.z;dst.y=oy-pt.y*sy*dst.z;
     }
-    zbuf.fill(0);background(cam);
+    zbuf.fill(0);
+    if(playing)scenery=null;
+    if(!playing&&scenery) pixels.set(scenery);
+    else {
+    background(cam);
     for(const a of ground){
       const world=a.pt;
       v.copy(world).applyMatrix4(view);
@@ -204,6 +208,8 @@ function softwareRenderer(canvas){
       if(a.z<=0||b.z<=0||d.z<=0)continue;
       const f=min(.93,.00021/a.z),l=(1-f)/3;
       triangle(a,b,d,pack((a.r+b.r+d.r)*l+f*240,(a.g+b.g+d.g)*l+f*200,(a.b+b.b+d.b)*l+f*175));
+    }
+    if(!playing)scenery=pixels.slice();
     }
     function drawMesh(m){
       if(!m.isMesh)return;
@@ -241,7 +247,7 @@ function softwareRenderer(canvas){
     g.globalAlpha=1;
   }
   return {shadowMap:{},setPixelRatio(){},setSize(width,height){
-    const scale=min(1,1040/width,700/height);
+    scenery=null;const scale=min(1,980/width,650/height);
     w=canvas.width=round(width*scale);h=canvas.height=round(height*scale);
     img=g.createImageData(w,h);pixels=new Uint32Array(img.data.buffer);zbuf=new Float32Array(w*h);
   },render};
@@ -525,6 +531,7 @@ function input(){
   return {roll:x||stickX,pitch:y||stickY,yaw:key('KeyE')-key('KeyQ'),
     power:key('KeyW')-key('KeyS'),fire:keys.has('Space'),missile:!!(key('ShiftLeft')||key('ShiftRight'))};
 }
+document.addEventListener('visibilitychange',()=>{lastPacket=now();resetControls()});
 function resetControls(){keys.clear();stickX=stickY=0;dragging=false;$('knob').style.transform=''}
 addEventListener('blur',resetControls);
 addEventListener('keydown',e=>{
@@ -657,7 +664,26 @@ async function launch(){
   const failure=msg=>{if(active())leave(msg)};
   const data={name:$('name').value||'VIPER',type:selected,room:room||'OPEN'};
   timeout=setTimeout(()=>failure('Connection timeout. Check the room or choose solo.'),14000);
-  const loop=fn=>{interval=setInterval(()=>{if(active()){if(playing&&now()-lastPacket>6)failure('Connection lost. Rejoin to resume.');else fn()}},50)};
+  const pending=[];
+  const loop=fn=>{
+    let last=now();
+    interval=setInterval(()=>{
+      if(!active())return;
+      const t=now(),gap=t-last;last=t;
+      if(me==='host'){
+        const steps=clamp(round(gap/.05),1,20);
+        if(steps>1&&document.hidden){
+          for(let i=1;i<steps;i++){
+            const extra=arena.frame();
+            pending.push(...extra.events);
+          }
+        }
+      }else if(playing&&!document.hidden&&gap<1&&t-lastPacket>20){
+        failure('Connection lost. Rejoin to resume.');return;
+      }
+      fn();
+    },50);
+  };
   if(nodeHost&&mode!=='solo'){
     const socket=io({reconnection:false,forceNew:true});
     transport={destroy:()=>socket.disconnect()};
@@ -673,7 +699,7 @@ async function launch(){
   function runHost(){
     me='host';arena.add(me,data);arena.balance();
     loop(()=>{
-      arena.input(me,input());const packet=arena.frame();receive(packet);
+      arena.input(me,input());const packet=arena.frame();if(pending.length)packet.events.unshift(...pending.splice(0));receive(packet);
       for(const c of guests.values())if(c.open&&c.bufferSize<3)c.send(packet);
     });
   }
@@ -890,7 +916,7 @@ function drawHud(p){
     label(warn,cx,top,compact?15:19,'white');
     if(p.out)label(p.out>=5?'AUTO RETURN ACTIVE':'AUTO RETURN IN '+Math.ceil(5-p.out),cx,top+31,13,amber);
   }
-  if(now()-lastPacket>.65)label('SIGNAL INTERRUPTED',cx,cy+70,14,amber);
+  if(me!=='host'&&now()-lastPacket>1.5)label('SIGNAL INTERRUPTED',cx,cy+70,14,amber);
   ctx.restore();
   if(damageFlash>0){
     const g=ctx.createRadialGradient(cx,cy,0,cx,cy,W*.6);
@@ -949,7 +975,9 @@ function showcase(dt){
 }
 let previous=now();
 function animate(){
-  const current=now(),dt=clamp(current-previous,.001,.1);previous=current;elapsed+=dt;
+  const current=now(),dt=clamp(current-previous,.001,.1);
+  if(document.hidden||(!gl&&!playing&&current-previous<.043&&elapsed>0)){requestAnimationFrame(animate);return}
+  previous=current;elapsed+=dt;
   for(const type in demo)demo[type].visible=!playing&&type===selected;
   const focus=playing?updateFlight(dt):showcase(dt);
   sun.position.copy(focus).addScaledVector(sunDir,165);sun.target.position.copy(focus);
